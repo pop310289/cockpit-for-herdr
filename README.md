@@ -4,28 +4,30 @@ A free web page for the coding agents you run in [Herdr](https://github.com/herd
 
 Everything here is a single offline file: no build step, no external requests, plain JavaScript and CSS, a Python (standard library) backend. Desktop layout only.
 
-| File | What it installs |
+One file, `herdr-cockpit.sh`, installs everything:
+
+| Part | What it is |
 |---|---|
-| `herdr-cockpit.sh` | The core: page, backend, Herdr plugin, extension point, kit components (AgentLoop, DataTable, ...). Empty data. |
-| `patches/hello-block.sh` | Example add-on: a small page registered through the extension point. |
-| `patches/task-flow.sh` | **Flows** page: each work lane drawn as an agent loop from local logs and reports. |
-| `patches/debug-inspector.sh` | **Debug inspector**: point at any block and see which file and line built it. |
+| Core | Page, backend, Herdr plugin, extension point, kit components (AgentLoop, DataTable, ...). Empty data. |
+| `hello-block` add-on | Example: a small page registered through the extension point. |
+| `task-flow` add-on | **Flows** page: each work lane drawn as an agent loop from local logs and reports. |
+| `debug-inspector` add-on | **Debug inspector**: point at any block and see which file and line built it. |
 | `tools/lane_flow.py` | Turns a folder of `logs/` and `reports/` into data for the Flows page. |
-| `skills/` | Agent skills: `parallel-lanes`, `ui-gap-loop`, `lane-report`, and three third-party `pstack` skills (MIT). |
+| `skills/` | Agent skills: `parallel-lanes`, `ui-gap-loop`, `lane-report`, and three third-party `pstack` skills (MIT). Also readable in this repo. |
 
 ## Install
 
 Requirements: macOS or Linux, Python 3.9+ (standard library only), git, and Herdr >= 0.9.0.
 
 ```sh
-sh herdr-cockpit.sh install          # unpack, verify checksums, register the plugin with Herdr
+sh herdr-cockpit.sh install          # core + all add-ons + skills + tools; verifies checksums, registers with Herdr
 sh herdr-cockpit.sh status
-sh patches/task-flow.sh install      # optional add-ons, any order
-sh patches/debug-inspector.sh install
+sh herdr-cockpit.sh uninstall        # removes only files it installed
 ```
 
-- Core default location: `~/.local/share/herdr-cockpit-public/<version>`; `--dir DIR` for another one, `--no-link` to unpack without registering with Herdr.
-- Add-ons go to `~/.config/herdr/plugins/config/herdr-cockpit/extensions/` (`--config-dir` to change). Each installer verifies checksums and only removes files it owns: `sh patches/<name>.sh uninstall`.
+- Core: `~/.local/share/herdr-cockpit-public/<version>` (`--dir DIR` to change; `--no-link` to skip Herdr registration; `--core-only` to skip the rest).
+- Add-ons: `~/.config/herdr/plugins/config/herdr-cockpit/extensions/` (`--config-dir` to change).
+- Skills and tools: `~/.local/share/herdr-cockpit-public/extras/` (`--extras-dir` to change). To use a skill with Claude Code, copy its folder to `~/.claude/skills/`. Existing files that this installer did not write are never overwritten.
 - The installer tries `python3`, then `python3.13` down to `python3.9`; set `COCKPIT_PYTHON` to choose one. On RHEL 8: `sudo dnf install python39 git`.
 
 ## Use
@@ -48,17 +50,17 @@ Answers and messages wait in the page's outbox until you press **Send**. Orders 
 ![DataTable tag picker](docs/img/dt3-tag-picker-open.png)
 ![DataTable dark](docs/img/dt3-dark.png)
 
-**Flows** (`patches/task-flow.sh`) - every lane as an AgentLoop; self-reports and independent reviews are marked separately; report cards show title, kind, verdict and excerpt. The package ships a two-flow fictional sample; generate your own with `python3 tools/lane_flow.py <folder> <lane>... --output flows.json` and keep it local.
+**Flows** (`task-flow` add-on) - every lane as an AgentLoop; self-reports and independent reviews are marked separately; report cards show title, kind, verdict and excerpt. The package ships a two-flow fictional sample; generate your own with `python3 ~/.local/share/herdr-cockpit-public/extras/tools/lane_flow.py <folder> <lane>... --output flows.json` and keep it local.
 
 ![Flows](docs/img/flows.png)
 
-**Debug inspector** (`patches/debug-inspector.sh`) - open the page with `?debug=1`, hold Option and click any block: the panel shows the file and line that created it, its outer blocks, the creation call chain, the highlighted source and the rendered HTML. Pick / Escape to select and release. Off unless `debug=1`.
+**Debug inspector** (`debug-inspector` add-on) - open the page with `?debug=1`, hold Option and click any block: the panel shows the file and line that created it, its outer blocks, the creation call chain, the highlighted source and the rendered HTML. Pick / Escape to select and release. Off unless `debug=1`.
 
 ## How it was checked
 
 - AgentLoop and DataTable were compared state by state against a reference implementation: pixel difference per state AgentLoop <= 1.2 % (9 states), DataTable 0.37-0.87 % (10 states), part geometry and computed styles (radius, shadow, font, colour) identical.
 - Behaviour checklists written by an independent reviewer, run in a real browser: AgentLoop 80/80, DataTable 98/98 (checks the sample data cannot trigger are reported separately, not counted).
-- Every installer was trial-installed into an empty folder; the full test suite runs on the merged source.
+- The one-file installer was trial-installed into an empty home folder: install, status, reinstall and uninstall succeed, the backend lists all three add-ons, and a damaged file is refused by checksum.
 
 ## Status
 
