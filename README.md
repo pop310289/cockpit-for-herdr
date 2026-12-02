@@ -1,0 +1,69 @@
+# Cockpit for Herdr
+
+A free web page for the coding agents you run in [Herdr](https://github.com/herdrdev/herdr): agent status, the questions agents are waiting on, a Send outbox, conversations, orders, outputs, records and a skill library. Herdr owns the terminals; Cockpit owns its orders and records.
+
+Everything here is a single offline file: no build step, no external requests, plain JavaScript and CSS, a Python (standard library) backend. Desktop layout only.
+
+| File | What it installs |
+|---|---|
+| `herdr-cockpit.sh` | The core: page, backend, Herdr plugin, extension point, kit components (AgentLoop, DataTable, ...). Empty data. |
+| `patches/hello-block.sh` | Example add-on: a small page registered through the extension point. |
+| `patches/task-flow.sh` | **Flows** page: each work lane drawn as an agent loop from local logs and reports. |
+| `patches/debug-inspector.sh` | **Debug inspector**: point at any block and see which file and line built it. |
+| `tools/lane_flow.py` | Turns a folder of `logs/` and `reports/` into data for the Flows page. |
+| `skills/` | Agent skills: `parallel-lanes`, `ui-gap-loop`, `lane-report`, and three third-party `pstack` skills (MIT). |
+
+## Install
+
+Requirements: macOS or Linux, Python 3.9+ (standard library only), git, and Herdr >= 0.9.0.
+
+```sh
+sh herdr-cockpit.sh install          # unpack, verify checksums, register the plugin with Herdr
+sh herdr-cockpit.sh status
+sh patches/task-flow.sh install      # optional add-ons, any order
+sh patches/debug-inspector.sh install
+```
+
+- Core default location: `~/.local/share/herdr-cockpit-public/<version>`; `--dir DIR` for another one, `--no-link` to unpack without registering with Herdr.
+- Add-ons go to `~/.config/herdr/plugins/config/herdr-cockpit/extensions/` (`--config-dir` to change). Each installer verifies checksums and only removes files it owns: `sh patches/<name>.sh uninstall`.
+- The installer tries `python3`, then `python3.13` down to `python3.9`; set `COCKPIT_PYTHON` to choose one. On RHEL 8: `sudo dnf install python39 git`.
+
+## Use
+
+In Herdr the plugin adds **Open Cockpit**, **Open this agent in Cockpit**, **Cockpit status** and **Stop Cockpit**. The page is at `http://127.0.0.1:8830/web/herdr/` (loopback only; on a server use `ssh -L 8830:127.0.0.1:8830 <host>`).
+
+Answers and messages wait in the page's outbox until you press **Send**. Orders need a team: two or more named Herdr agents (`lead` leads), or a `team.json` in the config folder above.
+
+## What the parts look like
+
+**AgentLoop** - one card per step (model, status, summary, tokens, tools), review returns drawn as arcs, artifacts as a grid; click a step, a count or an artifact for details.
+
+![AgentLoop](docs/img/aloop-default.png)
+![AgentLoop step card](docs/img/aloop-card-build.png)
+
+**DataTable** - a spreadsheet-like table: sort by column, select a cell or a range, copy and paste (TSV), edit by typing or double-click (Enter / Tab commit, Escape cancels), number parsing and formatting, undo / redo, add and clear rows, a tag picker, full keyboard use and screen-reader labels.
+
+![DataTable](docs/img/dt3-default.png)
+![DataTable range selection](docs/img/dt3-range-selected.png)
+![DataTable tag picker](docs/img/dt3-tag-picker-open.png)
+![DataTable dark](docs/img/dt3-dark.png)
+
+**Flows** (`patches/task-flow.sh`) - every lane as an AgentLoop; self-reports and independent reviews are marked separately; report cards show title, kind, verdict and excerpt. The package ships a two-flow fictional sample; generate your own with `python3 tools/lane_flow.py <folder> <lane>... --output flows.json` and keep it local.
+
+![Flows](docs/img/flows.png)
+
+**Debug inspector** (`patches/debug-inspector.sh`) - open the page with `?debug=1`, hold Option and click any block: the panel shows the file and line that created it, its outer blocks, the creation call chain, the highlighted source and the rendered HTML. Pick / Escape to select and release. Off unless `debug=1`.
+
+## How it was checked
+
+- AgentLoop and DataTable were compared state by state against a reference implementation: pixel difference per state AgentLoop <= 1.2 % (9 states), DataTable 0.37-0.87 % (10 states), part geometry and computed styles (radius, shadow, font, colour) identical.
+- Behaviour checklists written by an independent reviewer, run in a real browser: AgentLoop 80/80, DataTable 98/98 (checks the sample data cannot trigger are reported separately, not counted).
+- Every installer was trial-installed into an empty folder; the full test suite runs on the merged source.
+
+## Status
+
+Preview. Tested against a stand-in Herdr and in a browser; terminal key handling on a real Herdr screen is unproven. Reports welcome.
+
+## Licence and third-party code
+
+`skills/pstack/` is copied unmodified from pstack v0.15.48 (MIT, Copyright (c) 2026 Lauren Tan); see `skills/pstack/LICENSE` and `skills/pstack/NOTICE`. Model logos used as agent avatars belong to their owners.

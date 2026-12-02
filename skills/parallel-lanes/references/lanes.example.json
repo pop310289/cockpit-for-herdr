@@ -1,0 +1,28 @@
+{
+  "base": "job",
+  "lanes": {
+    "ui": {
+      "worktree": "worktrees/ui",
+      "port": 8101,
+      "commands": ["test", "build"]
+    },
+    "tests": {
+      "worktree": "worktrees/tests",
+      "port": 8102,
+      "commands": ["test"]
+    }
+  },
+  "commands": {
+    "test": {
+      "argv": ["python3", "-B", "{arg0}"],
+      "args": ["tests/test_[a-z0-9_]+\\.py"],
+      "timeout": 300,
+      "env": {"TEST_PORT": "{port}"}
+    },
+    "build": {
+      "argv": ["python3", "-B", "tools/build.py"],
+      "args": [],
+      "timeout": 300
+    }
+  }
+}
