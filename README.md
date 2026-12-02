@@ -25,10 +25,45 @@ sh herdr-cockpit.sh status
 sh herdr-cockpit.sh uninstall        # removes only files it installed
 ```
 
+Already running an older or edited Cockpit? See [Upgrade when you changed Cockpit](#upgrade-when-you-changed-cockpit).
+
 - Core: `~/.local/share/herdr-cockpit-public/<version>` (`--dir DIR` to change; `--no-link` to skip Herdr registration; `--core-only` to skip the rest).
 - Add-ons: `~/.config/herdr/plugins/config/herdr-cockpit/extensions/` (`--config-dir` to change).
 - Skills and tools: `~/.local/share/herdr-cockpit-public/extras/` (`--extras-dir` to change). To use a skill with Claude Code, copy its folder to `~/.claude/skills/`. Existing files that this installer did not write are never overwritten.
 - The installer tries `python3`, then `python3.13` down to `python3.9`; set `COCKPIT_PYTHON` to choose one. On RHEL 8: `sudo dnf install python39 git`.
+
+## Upgrade when you changed Cockpit
+
+If you edited an installed Cockpit (or run your own copy or git checkout of it), a plain `install` of a new version stops and says so. Use `merge`:
+
+```sh
+sh herdr-cockpit.sh merge                          # finds the edited Cockpit (installed or linked in Herdr)
+sh herdr-cockpit.sh merge --from ~/my-cockpit      # or point at it; for a git checkout add --base-ref <commit>
+```
+
+`merge` unpacks the new version into a new folder and compares three copies of every file: the release you started from, your copy, and the new release.
+
+| Your copy vs original | New release vs original | Result in the new folder |
+|---|---|---|
+| unchanged | changed | new version |
+| changed | unchanged | your version |
+| changed | changed | combined by `git merge-file`; overlapping edits are left as conflict blocks |
+| added by you | - | copied over |
+| deleted on one side, changed on the other | | left for a decision |
+
+Your old folder is never touched and nothing is switched. `merge` writes `MERGE.md` beside the new folder: the file lists, the conflicts, the rules (keep the user's changes; move new panels into add-ons so later upgrades need no merging) and the exact commands. Hand it to your coding agent ("follow MERGE.md"). The agent then runs the check printed there:
+
+```sh
+sh herdr-cockpit.sh verify --dir <new folder> --work-dir <merge folder>
+```
+
+`verify` **fails** if one of your kept or added files no longer matches your copy, a file you deleted is back, an automatically merged file was changed afterwards, a shipped file is missing, a conflict still has markers or is still the plain new version, a delete-vs-change file has no decision, your old copy changed after the merge, a Python / JSON / JavaScript file does not parse, or the backend does not serve. It **warns** when lines you added are not found as-is in a resolved conflict; those need judgement, and the agent must answer each warning. Switch Herdr to the new folder (commands at the end of `MERGE.md`) only after it passes.
+
+The original release is known because every install keeps a pristine copy under `~/.local/share/herdr-cockpit-public/.base/`. Without it (older installs, plain copies) `merge` still separates your edits from upstream edits where it can, but files changed on both sides must be merged by hand; for a git checkout, `--base-ref` names the commit that matched a release.
+
+Add-ons need no merging: they attach through the extension point, and `install --addons-only` refuses a core without one. Skills and tools you edited are never overwritten; the new version is written beside them as `<file>.new`. `uninstall` checks everything first and removes nothing if it cannot remove it all; it never deletes your files.
+
+Known limits: the conflict check reads text, not meaning, so a user change that was commented out instead of kept is not caught (review the warnings and diffs); files ignored by git in a checkout are copied as user files; the merge record lives outside the new folder, and deleting it by hand turns the merge-specific checks off.
 
 ## Use
 
@@ -61,6 +96,7 @@ Answers and messages wait in the page's outbox until you press **Send**. Orders 
 - AgentLoop and DataTable were compared state by state against a reference implementation: pixel difference per state AgentLoop <= 1.2 % (9 states), DataTable 0.37-0.87 % (10 states), part geometry and computed styles (radius, shadow, font, colour) identical.
 - Behaviour checklists written by an independent reviewer, run in a real browser: AgentLoop 80/80, DataTable 98/98 (checks the sample data cannot trigger are reported separately, not counted).
 - The one-file installer was trial-installed into an empty home folder: install, status, reinstall and uninstall succeed, the backend lists all three add-ons, and a damaged file is refused by checksum.
+- Upgrade and merge were attacked by four independent test rounds; every problem they found became a regression check (51 in all), each confirmed to fail on the code before its fix and to pass after.
 
 ## Status
 

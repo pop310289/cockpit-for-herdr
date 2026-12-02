@@ -11409,13 +11409,17 @@ XzKAJupzK7tWsqfARRpHOzB5alw5t8aZnDSY3k3MHKwS9WniM+7EYSUTRVg3wLJSaCaKaph2JReFYqVU
 mMGS5H5l5j+X5q9Ry/0hK91byLeBUgmVhGns8aoMgVUNhFUUzV0T7uvWzaF3GnH3JeDuy78v/778+/Lvy78/7t//BiUOYAwAiBMA
 """
 
-import argparse, base64, hashlib, io, json, os, shutil, subprocess, sys, tarfile, tempfile
+import argparse, base64, difflib, shlex, hashlib, io, json, os, re, shutil, socket, subprocess, sys, tarfile, tempfile, time, urllib.request
 from pathlib import Path
 
 PATCHES = ["hello-block", "task-flow", "debug-inspector"]
 HOME = Path.home()
+SHARE = HOME / ".local/share/herdr-cockpit-public"
+BASES = SHARE / ".base"
 DEFAULT_CONFIG = HOME / ".config/herdr/plugins/config/herdr-cockpit"
-EXTRAS = HOME / ".local/share/herdr-cockpit-public/extras"
+EXTRAS = SHARE / "extras"
+MANIFEST = ".cockpit-public-install.json"
+SKIP_DIRS = {"__pycache__", ".git", "node_modules", "pro", "tests", "fixtures", "run", "runs", "orders", "records", "transcripts"}
 
 
 def payload(tmp):
@@ -11430,43 +11434,104 @@ def payload(tmp):
     return Path(tmp)
 
 
-def sh(script, *args):
-    print("+ sh %s %s" % (script.name, " ".join(args)), flush=True)
-    return subprocess.call(["/bin/sh", str(script)] + list(args))
+def sh(script, *args, quiet=False):
+    if not quiet:
+        print("+ sh %s %s" % (script.name, " ".join(args)), flush=True)
+    out = subprocess.DEVNULL if quiet else None
+    return subprocess.call(["/bin/sh", str(script)] + list(args), stdout=out, stderr=out)
+
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
 def tree_files(root):
     return sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file())
 
 
+# ---------- Herdr lookups (never run with --no-link) ----------
+
+def herdr_cockpits():
+    """[(plugin_id, local_dir, config_dir)] for linked Cockpit plugins, read from `herdr plugin list`"""
+    if not shutil.which("herdr"):
+        return []
+    try:
+        text = subprocess.run(["herdr", "plugin", "list"], capture_output=True, text=True, timeout=15).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    found, cur = [], None
+    for line in text.splitlines():
+        m = re.match(r"\s*-\s+(\S+)\s+\(([^)]*)\).*\[local:([^\]]+)\]", line)
+        if m:
+            cur = [m.group(1), Path(m.group(3)).parent, None]
+            if "cockpit" in (m.group(1) + m.group(2)).lower():
+                found.append(cur)
+            continue
+        m = re.match(r"\s*config:\s*(\S.*)$", line)
+        if m and cur is not None:
+            cur[2] = Path(m.group(1).strip())
+    return [tuple(x) for x in found]
+
+
+def has_extension_point(core_dir):
+    return (Path(core_dir) / "cockpit/herdr_extensions.py").is_file()
+
+
+# ---------- skills / tools ----------
+
+def extras_record(dest):
+    """{path: sha at install time}; the first format was a plain list (no checksums)"""
+    m = dest / ".bundle-files.json"
+    if not m.exists():
+        return {}
+    data = json.loads(m.read_text())
+    return data if isinstance(data, dict) else {n: None for n in data}
+
+
 def copy_extras(src, dest):
-    """copy skills/ and tools/ into dest; never overwrite a file that differs unless we own it"""
-    manifest = dest / ".bundle-files.json"
-    owned = set(json.loads(manifest.read_text())) if manifest.exists() else set()
-    plan = [n for top in ("skills", "tools") for n in [top + "/" + f for f in tree_files(src / top)]]
-    clash = [n for n in plan if (dest / n).exists() and n not in owned
-             and (dest / n).read_bytes() != (src / n).read_bytes()]
-    if clash:
-        sys.exit("refusing to overwrite files not installed by this bundle: " + ", ".join(clash[:5]))
+    """copy skills/ and tools/; a file the user edited (or did not come from us) is kept and the new one written beside it"""
+    rec = extras_record(dest)
+    plan = [top + "/" + f for top in ("skills", "tools") for f in tree_files(src / top)]
+    kept, out = [], {}
+    for n, h in rec.items():  # .new files we wrote earlier stay ours while unchanged
+        if n not in plan and h and (dest / n).is_file() and sha(dest / n) == h:
+            out[n] = h
     for n in plan:
-        (dest / n).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src / n, dest / n)
+        d, s_ = dest / n, src / n
+        new_sha = sha(s_)
+        if d.exists() and sha(d) != new_sha and (rec.get(n) is None or sha(d) != rec[n]):
+            out[n] = rec.get(n)
+            for side in (n + ".new", n + ".new-" + VERSION):
+                t = dest / side
+                if not t.exists() or (out.get(side) and sha(t) == out[side]) or sha(t) == new_sha:
+                    shutil.copy2(s_, t); out[side] = new_sha; kept.append((n, side)); break
+            else:
+                kept.append((n, None))
+            continue
+        d.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(s_, d); out[n] = new_sha
     dest.mkdir(parents=True, exist_ok=True)
-    manifest.write_text(json.dumps(sorted(owned | set(plan)), indent=1))
+    (dest / ".bundle-files.json").write_text(json.dumps(out, indent=1, sort_keys=True))
+    for n, side in kept:
+        print("kept your edited %s; " % (dest / n) + ("the new version is beside it as %s" % side if side else "your .new files were left alone too"))
     return len(plan)
 
 
 def remove_extras(dest):
-    manifest = dest / ".bundle-files.json"
-    if not manifest.exists():
-        return 0
-    n = 0
-    for name in json.loads(manifest.read_text()):
+    rec = extras_record(dest)
+    n, kept = 0, []
+    for name, h in rec.items():
         p = dest / name
         if p.is_file():
+            if h is None or sha(p) != h:
+                kept.append(name); continue
             p.unlink(); n += 1
-    manifest.unlink()
-    for d in sorted((p for p in dest.rglob("*") if p.is_dir()), key=lambda p: -len(p.parts)):
+    if kept:
+        (dest / ".bundle-files.json").write_text(json.dumps({k: rec[k] for k in kept}, indent=1))
+        print("kept %d skill/tool file(s) you edited: %s" % (len(kept), ", ".join(kept[:5])))
+    elif (dest / ".bundle-files.json").exists():
+        (dest / ".bundle-files.json").unlink()
+    for d in sorted((p for p in dest.rglob("*") if p.is_dir()), key=lambda p: -len(p.parts)) if dest.exists() else []:
         if not any(d.iterdir()):
             d.rmdir()
     if dest.exists() and not any(dest.iterdir()):
@@ -11474,48 +11539,834 @@ def remove_extras(dest):
     return n
 
 
+# ---------- pristine copies, so a later upgrade can tell user edits from upstream edits ----------
+
+def save_base(core_dir):
+    m = json.loads((core_dir / MANIFEST).read_text())
+    dest = BASES / m["version"]
+    if (dest / MANIFEST).exists():
+        return dest
+    tmp = BASES / (".tmp-" + m["version"])
+    shutil.rmtree(tmp, ignore_errors=True)
+    for name, digest in m["files"].items():
+        if sha(core_dir / name) != digest:
+            return None  # already edited: not pristine, do not record
+        (tmp / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(core_dir / name, tmp / name)
+    shutil.copy2(core_dir / MANIFEST, tmp / MANIFEST)
+    tmp.rename(dest)
+    return dest
+
+
+def addons(src, cfg, core_dir):
+    if core_dir is not None and not has_extension_point(core_dir):
+        print("STOP: the Cockpit core at %s has no extension point (cockpit/herdr_extensions.py), so add-ons "
+              "would never load. Upgrade the core first: sh herdr-cockpit.sh merge" % core_dir, file=sys.stderr)
+        return 1
+    rc = 0
+    for p in PATCHES:
+        rc |= sh(src / "patches" / (p + ".sh"), "install", "--config-dir", str(cfg))
+    return rc
+
+
+
+# ---------- scanning an existing copy ----------
+
+def scan(root, installed, known=()):
+    """files a user may own in ROOT.
+    installed=True (an install folder): every regular file except bytecode, .git and the install record.
+    installed=False (a checkout): only files under the package's top folders, outside test/paid/runtime folders.
+    Returns (files, symlinks, left_behind) as sorted relative paths."""
+    files, links, left = [], [], []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        rel_dir = Path(dirpath).relative_to(root)
+        for d in list(dirnames):
+            full = Path(dirpath) / d
+            if d in (".git", "__pycache__"):
+                dirnames.remove(d)
+            elif d == "node_modules":
+                left.append((rel_dir / d).as_posix() + "/"); dirnames.remove(d)
+            elif full.is_symlink():
+                links.append((rel_dir / d).as_posix()); dirnames.remove(d)
+        for f in filenames:
+            rel = (rel_dir / f).as_posix()
+            full = Path(dirpath) / f
+            if f.endswith(".pyc") or rel == MANIFEST or f in JUNK:
+                continue
+            if full.is_symlink():
+                links.append(rel); continue
+            if not full.is_file():
+                continue
+            if not os.access(full, os.R_OK):
+                left.append(rel); continue
+            files.append(rel)
+    if not installed:
+        keep = []
+        for n in files:
+            parts = n.split("/")
+            if n in known or (len(parts) > 1 and parts[0] in TOPS and not any(p in SKIP_DIRS or p.startswith(".") for p in parts)):
+                keep.append(n)
+            else:
+                left.append(n)
+        files = keep
+    return sorted(files), sorted(links), sorted(left)
+
+
+TOPS = {"cockpit", "plugin", "web", "docs"}
+JUNK = {".DS_Store", "Thumbs.db", "desktop.ini"}
+
+
+def edited(d):
+    """files of an installed Cockpit at D that differ from its install record (changed, missing, added, symlinks)"""
+    sums = json.loads((d / MANIFEST).read_text()).get("files", {})
+    files, links, _ = scan(d, installed=True)
+    out = [n for n, h in sums.items() if not (d / n).is_file() or (d / n).is_symlink() or sha(d / n) != h]
+    out += [n for n in files if n not in sums] + links
+    return sorted(set(out))
+
+
+INDEX = SHARE / ".index.json"
+
+
+def index():
+    try:
+        ix = json.loads(INDEX.read_text())
+    except (OSError, ValueError):
+        return {"merges": {}, "installs": []}
+    ix["merges"] = {k: v for k, v in ix.get("merges", {}).items() if Path(k).exists()}  # start-over deletes the folder
+    return ix
+
+
+def save_index(ix):
+    SHARE.mkdir(parents=True, exist_ok=True)
+    tmp = INDEX.with_suffix(".tmp"); tmp.write_text(json.dumps(ix, indent=1)); tmp.replace(INDEX)
+
+
+def note_install(d):
+    ix = index(); d = str(Path(d).resolve())
+    ix.get("merges", {}).pop(d, None)  # a fresh install there replaces any earlier merge
+    if d not in ix.setdefault("installs", []):
+        ix["installs"].append(d)
+    save_index(ix)
+
+
+def forget_install(d):
+    ix = index(); d = str(Path(d).resolve())
+    if d in ix.get("installs", []):
+        ix["installs"].remove(d)
+        if not ix["installs"] and not ix.get("merges"):
+            INDEX.unlink(missing_ok=True)
+        else:
+            save_index(ix)
+
+
+def merge_entry(stage):
+    return index().get("merges", {}).get(str(Path(stage).resolve()))
+
+
+def merged_into(d):
+    """the merged copy made from old folder D, if one is recorded and still exists"""
+    for to, m in index().get("merges", {}).items():
+        if m.get("from") == str(d.resolve()) and Path(to).exists():
+            r = Path(m["work"]) / "result.json"
+            if r.exists() and not old_changes(json.loads(r.read_text())):
+                return Path(to)
+    return None
+
+
+def merge_record_for(stage):
+    m = merge_entry(stage)
+    return m if m and Path(stage).exists() else None
+
+
+def default_work(stage):
+    m = merge_entry(stage)
+    return Path(m["work"]) if m else stage.parent / ("merge-" + stage.name)
+
+
+# ---------- git base ----------
+
+def git(*args, cwd):
+    return subprocess.run(["git", "-C", str(cwd)] + list(args), capture_output=True, check=True).stdout
+
+
+def git_base(old, ref):
+    """{relative path: bytes} for files under OLD as they were at git REF"""
+    try:
+        root = Path(os.fsdecode(git("rev-parse", "--show-toplevel", cwd=old).strip()))
+        commit = os.fsdecode(git("rev-parse", "--verify", "--quiet", ref + "^{commit}", cwd=old).strip())
+    except subprocess.CalledProcessError:
+        raise SystemExit("--base-ref %s: not a commit in the git checkout at %s" % (ref, old))
+    prefix = old.resolve().relative_to(root.resolve()).as_posix()
+    prefix = "" if prefix == "." else prefix
+    raw = git("ls-tree", "-r", "-z", "--name-only", commit, "--", prefix or ".", cwd=root)
+    out = {}
+    for b in raw.split(b"\0"):
+        if not b:
+            continue
+        n = os.fsdecode(b)
+        rel = n[len(prefix) + 1:] if prefix else n
+        out[rel] = git("cat-file", "blob", "%s:%s" % (commit, n), cwd=root)
+    return out
+
+
+def in_git(path):
+    return subprocess.call(["git", "-C", str(path), "rev-parse", "--is-inside-work-tree"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
+
+
+def expectations(base, local, new):
+    """what a correct merge must keep from the user's side, as substring counts.
+    need[line] = minimum occurrences (lines the user added), most[line] = maximum (lines the user removed). None for binary."""
+    try:
+        x, y, z = base.decode(), local.decode(), new.decode()
+    except UnicodeDecodeError:
+        return None
+    xl, yl = x.splitlines(), y.splitlines()
+    need, most = {}, {}
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, xl, yl, autojunk=False).get_opcodes():
+        if tag in ("insert", "replace"):
+            for l in (v.strip() for v in yl[j1:j2]):
+                d = y.count(l) - x.count(l) if l else 0
+                if l and d > 0:
+                    need[l] = z.count(l) + d
+        if tag in ("delete", "replace"):
+            for r in (v.strip() for v in xl[i1:i2]):
+                d = y.count(r) - x.count(r) if len(r) >= 8 else 0
+                if d < 0:
+                    most[r] = max(0, z.count(r) + d)
+    return {"need": need, "most": most}
+
+
+def normalized(b):
+    return b"\n".join(l.rstrip() for l in b.splitlines() if l.strip())
+
+
+def unified(a, b, name, la, lb):
+    try:
+        return "".join(difflib.unified_diff(a.decode().splitlines(True), b.decode().splitlines(True), la + "/" + name, lb + "/" + name))
+    except UnicodeDecodeError:
+        return "binary file differs\n"
+
+
+# ---------- merge ----------
+
+def inside(a, b):
+    a, b = a.resolve(), b.resolve()
+    return a == b or b in a.parents
+
+
+def merge(a, src):
+    linked = [] if a.no_link else herdr_cockpits()
+    if a.from_dir:
+        old = Path(a.from_dir).expanduser()
+    else:
+        here = (SHARE / VERSION).resolve()
+        cands = {d.resolve() for _, d, _ in linked} | {d.resolve() for d in SHARE.glob("0.*") if (d / MANIFEST).exists()}
+        cands |= {Path(x).resolve() for x in index().get("installs", []) if (Path(x) / MANIFEST).exists()}
+        cands = [d for d in cands if d != here and not merged_into(d)]
+        if not cands:
+            sys.exit("no existing Cockpit found; use install, or point at it with --from DIR")
+        changed = [d for d in cands if not (d / MANIFEST).exists() or edited(d)]
+        if len(changed) > 1:
+            sys.exit("several Cockpit copies have changes; choose one with --from:\n  " + "\n  ".join(map(str, sorted(changed))))
+        old = changed[0] if changed else max(cands, key=lambda d: d.stat().st_mtime)
+    if not old.is_dir() or old.is_symlink():
+        sys.exit("--from %s: not a folder" % old)
+    old = old.resolve()
+    if not (old / "cockpit").is_dir() or not (old / "plugin").is_dir():
+        sys.exit("%s does not look like a Cockpit (needs cockpit/ and plugin/)" % old)
+    stage = (Path(a.dir).expanduser() if a.dir else SHARE / VERSION).absolute()
+    work = (Path(a.work_dir).expanduser() if a.work_dir else default_work(stage)).absolute()
+    for p, what in ((stage, "--dir"), (work, "--work-dir")):
+        if inside(p, old) or inside(old, p):
+            sys.exit("%s %s must be outside the old copy %s" % (what, p, old))
+        if p.exists():
+            m = merge_entry(stage)
+            if m:
+                sys.exit("a merge into %s already exists; continue it with %s/MERGE.md. "
+                         "To start over, delete both %s and %s first." % (stage, m["work"], stage, m["work"]))
+            sys.exit("already exists: %s; remove it (or choose another %s) and run merge again" % (p, what))
+    if inside(work, stage) or inside(stage, work):
+        sys.exit("--dir and --work-dir must not contain each other")
+    try:
+        return do_merge(a, src, old, stage, work, linked)
+    except BaseException:
+        for p in (stage, work):  # both were created by this run (checked above), so removing them loses nothing
+            shutil.rmtree(p, ignore_errors=True)
+        print("merge failed; removed the half-made %s and %s. The old copy was not touched." % (stage, work), file=sys.stderr)
+        raise
+
+
+def old_state(old, installed, known=()):
+    files, links, _ = scan(old, installed=installed, known=known)
+    st = {n: sha(old / n) for n in files}
+    st.update({n: "symlink" for n in links})
+    return st
+
+
+def old_changes(res):
+    """files of the old copy that changed since the merge (the agent would miss them)"""
+    old = Path(res["from"])
+    if not old.is_dir() or "old_files" not in res:
+        return []
+    now = old_state(old, res.get("old_installed", True), set(res.get("new_files", {})) | set(res.get("old_known", [])))
+    was = res["old_files"]
+    return sorted(n for n in set(now) | set(was) if now.get(n) != was.get(n))
+
+
+class NameClash(Exception):
+    pass
+
+
+def do_merge(a, src, old, stage, work, linked):
+    if sh(src / "core.sh", "install", "--dir", str(stage), "--no-link", quiet=True):
+        raise SystemExit("could not unpack the new version into %s" % stage)
+    save_base(stage)
+    new_sums = json.loads((stage / MANIFEST).read_text())["files"]
+    old_version, base_sums, base_bytes, base_kind = None, None, {}, "none"
+    has_record = (old / MANIFEST).exists()
+    if a.base_ref:
+        base_bytes = git_base(old, a.base_ref)
+        base_sums = {n: hashlib.sha256(b).hexdigest() for n, b in base_bytes.items()}
+        base_kind = "git %s" % a.base_ref
+    elif has_record:
+        om = json.loads((old / MANIFEST).read_text())
+        old_version, base_sums = om.get("version"), om.get("files", {})
+        bdir = BASES / str(old_version)
+        if (bdir / MANIFEST).exists():
+            base_bytes = {n: (bdir / n).read_bytes() for n in base_sums if (bdir / n).is_file()}
+            base_kind = "pristine copy " + str(bdir)
+        else:
+            base_kind = "checksums only (no pristine copy of %s): files changed on both sides cannot be auto-merged" % old_version
+    files, links, left = scan(old, installed=has_record, known=set(new_sums) | set(base_sums or {}) if has_record else set(new_sums))
+    if base_sums is not None and not has_record:  # git base: same filter as the checkout scan
+        base_sums = {n: h for n, h in base_sums.items() if n in set(files) | set(new_sums) or
+                     (n.split("/")[0] in TOPS and not any(p in SKIP_DIRS or p.startswith(".") for p in n.split("/")))}
+    is_git = in_git(old)
+    (work / "local").mkdir(parents=True); (work / "diffs").mkdir()
+    entries = []
+
+    def add(n, cls, note="", against=None, merged=None):
+        lp = old / n
+        e = {"path": n, "class": cls, "note": note,
+             "local": sha(lp) if lp.is_file() and not lp.is_symlink() and os.access(lp, os.R_OK) else None, "new": new_sums.get(n)}
+        if merged is not None:
+            e["merged"] = merged
+        nb = BASES / VERSION / n
+        if against is not None and e["local"] and nb.is_file():
+            e["expect"] = expectations(against, lp.read_bytes(), nb.read_bytes())
+        if e["local"] and cls not in ("same", "upstream"):
+            (work / "local" / n).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(lp, work / "local" / n)
+        entries.append(e)
+
+    def diff(n, text):
+        (work / "diffs" / (n + ".diff")).parent.mkdir(parents=True, exist_ok=True)
+        (work / "diffs" / (n + ".diff")).write_text(text)
+
+    def put(n):
+        t = stage / n
+        if t.is_dir() or any(q.is_file() for q in t.parents if inside(q, stage) and q != stage):
+            raise NameClash(n)
+        t.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(old / n, t)
+
+    def safe_put(n, cls, note=""):
+        try:
+            put(n); add(n, cls, note)
+        except NameClash:
+            add(n, "decide", "its name clashes with a folder or file in the new version: not copied; your copy is in local/")
+
+    local_set = set(files)
+    skip_names = set()
+    new_lower = {n.lower(): n for n in new_sums}
+    for n in sorted(local_set):
+        twin = new_lower.get(n.lower())
+        if twin and twin != n and n not in new_sums:
+            local_set.discard(n)
+            if base_sums is not None and base_sums.get(n) == sha(old / n):
+                skip_names.add(n); continue  # upstream renamed it by case and you never edited it
+            (work / "local" / n).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(old / n, work / "local" / n)
+            entries.append({"path": n, "class": "decide", "local": sha(old / n), "new": None,
+                            "note": "name differs only in letter case from the new file %s (the same file on case-insensitive disks): not copied; your copy is in local/" % twin})
+            skip_names.add(n)
+    for n in sorted(set(new_sums) | local_set | set(base_sums or {})):
+        if n in skip_names:
+            continue
+        lp, sp = old / n, stage / n
+        l = sha(lp) if n in local_set else None
+        nw = new_sums.get(n)
+        if base_sums is None:  # no base: only "same", "added" (assumed) or "review"
+            if l is None:
+                add(n, "only_new", "in the new version but not in your copy: a new upstream file, or one you deleted")
+            elif nw is None:
+                safe_put(n, "added", "no base: assumed you added it")
+            elif l == nw:
+                add(n, "same")
+            else:
+                diff(n, unified(lp.read_bytes(), sp.read_bytes(), n, "yours", "new"))
+                add(n, "review", "no base: new version in the new folder, your copy in local/", against=sp.read_bytes())
+            continue
+        b = base_sums.get(n)
+        if l == b:
+            if b != nw:
+                add(n, "upstream")
+            continue
+        if l == nw:
+            add(n, "same"); continue
+        if b is None:
+            if nw is None:
+                safe_put(n, "added")
+            else:
+                diff(n, unified(lp.read_bytes(), sp.read_bytes(), n, "yours", "new"))
+                add(n, "conflict_manual", "you and upstream both added this file: new version in the new folder, yours in local/", against=sp.read_bytes())
+            continue
+        if nw == b:
+            if l is None:
+                sp.unlink(missing_ok=True); add(n, "deleted_by_you")
+            else:
+                safe_put(n, "kept")
+            continue
+        if l is None:
+            add(n, "decide", "you deleted it, upstream changed it: the new version is in the new folder; keep or delete it")
+            continue
+        if nw is None:
+            safe_put(n, "decide", "upstream deleted it, you changed it: your copy was kept in the new folder; keep or delete it")
+            continue
+        if n in base_bytes:
+            with tempfile.TemporaryDirectory() as t:
+                bf = Path(t) / "base"; bf.write_bytes(base_bytes[n])
+                r = subprocess.run(["git", "merge-file", "-p", "--diff3", "-L", "yours", "-L", "base", "-L", "new",
+                                    str(lp), str(bf), str(sp)], capture_output=True)
+            diff(n, unified(base_bytes[n], lp.read_bytes(), n, "base", "yours"))
+            if 0 <= r.returncode <= 127 and b"\0" not in r.stdout:
+                sp.write_bytes(r.stdout)
+                if r.returncode == 0:
+                    add(n, "auto_merged", against=base_bytes[n], merged=sha(sp))
+                else:
+                    add(n, "conflict", "%d conflict block(s) marked in the file" % r.returncode, against=base_bytes[n])
+                continue
+            add(n, "conflict_manual", "could not merge automatically (binary?): new version in the new folder, yours in local/")
+        else:
+            newb = sp.read_bytes()
+            diff(n, unified(lp.read_bytes(), newb, n, "yours", "new"))
+            add(n, "conflict_manual", "no base content: new version in the new folder, yours in local/", against=newb)
+    for n in links:
+        add(n, "left_behind", "symlink: not copied")
+    for n in left:
+        add(n, "left_behind", "outside the package folders: not copied")
+
+    for n in sorted(local_set):
+        lp, sp = old / n, stage / n
+        if sp.is_file() and os.access(lp, os.X_OK) and not os.access(sp, os.X_OK):
+            sp.chmod(sp.stat().st_mode | 0o111)
+            add(n, "mode_kept", "you made it executable; kept")
+    record = {"from": str(old), "to": str(stage.resolve()), "work": str(work), "old_version": old_version,
+              "new_version": VERSION, "base": base_kind, "new_files": new_sums, "entries": entries,
+              "old_installed": has_record, "old_known": sorted(set(base_sums or {})),
+              "old_files": old_state(old, has_record, set(new_sums) | set(base_sums or {})),
+              "manifest_sha": sha(stage / MANIFEST)}
+    (work / "result.json").write_text(json.dumps(record, indent=1))
+    ix = index()
+    ix.setdefault("merges", {})[str(stage.resolve())] = {"work": str(work.resolve()), "from": str(old),
+                                                         "result_sha": sha(work / "result.json")}
+    save_index(ix)
+    write_merge_md(work, old, stage, record, is_git and not has_record and not a.base_ref, linked)
+    counts = {}
+    for e in entries:
+        counts[e["class"]] = counts.get(e["class"], 0) + 1
+    print("merged into %s (not switched)" % stage)
+    for k in CLASS_ORDER:
+        if counts.get(k):
+            print("  %-16s %d" % (k, counts[k]))
+    print("next: give %s to your agent" % (work / "MERGE.md"))
+    return 1 if any(counts.get(k) for k in ("conflict", "conflict_manual", "decide", "review")) else 0
+
+
+CLASS_ORDER = ["conflict", "conflict_manual", "decide", "review", "auto_merged", "kept", "added",
+               "deleted_by_you", "mode_kept", "left_behind", "only_new", "upstream", "same"]
+TITLES = {
+    "conflict": ("Conflicts with markers: resolve", "Both sides changed the same lines. The file in the new folder holds `<<<<<<< yours` / `||||||| base` / `=======` / `>>>>>>> new` blocks. Keep the user's intent and the new behaviour; remove every marker line."),
+    "conflict_manual": ("Conflicts without markers: merge by hand", "The new folder holds the new version; the user's copy is in `local/`. Bring the user's changes over."),
+    "decide": ("Deleted on one side, changed on the other: decide", "Keep or delete the file in the new folder, then list its path in `resolved.txt` and say what you chose."),
+    "review": ("Changed, but no base to compare: review", "No record of the original files, so the user's edits and upstream edits cannot be told apart. The new folder holds the new version, the user's copy is in `local/`; carry over what the user changed on purpose."),
+    "auto_merged": ("Merged automatically: check", "Both sides changed different lines; `git merge-file` combined them. Read `diffs/` (base vs yours) and confirm the result."),
+    "kept": ("Kept the user's version", "Only the user changed these; their version is in the new folder."),
+    "added": ("Files the user added", "Copied into the new folder."),
+    "deleted_by_you": ("Files the user deleted", "Removed from the new folder too."),
+    "mode_kept": ("Permission changes kept", "The user made these executable; the new copies are executable too."),
+    "left_behind": ("Left behind: not copied", "In the old copy but not carried over. Tell the user; copy any that belong to the app."),
+    "only_new": ("Only in the new version", "Either new upstream files or files the user deleted (no base to tell). Remove one only if the user clearly deleted it, and list it in `resolved.txt`."),
+    "upstream": ("Changed only upstream", "Taken from the new version."),
+    "same": ("Identical on both sides", "Nothing to do."),
+}
+
+
+def show(path):
+    return json.dumps(path) if any(c in path for c in "`\n\r\t") or not path.isprintable() else path
+
+
+def Q(p):
+    return shlex.quote(str(p))
+
+
+def write_merge_md(work, old, stage, record, suggest_ref, linked):
+    me = Path(sys.argv[1]).resolve()
+    link_old = [pid for pid, d, _ in linked if d.resolve() == old]
+    by = {}
+    for e in record["entries"]:
+        by.setdefault(e["class"], []).append(e)
+    L = []; w = L.append
+    w("# Cockpit upgrade: merge brief for an agent\n")
+    w("Upgrade the user's Cockpit from `%s` (version %s) to %s **without losing the user's own changes**." % (old, record["old_version"] or "unknown", VERSION))
+    w("The new version is unpacked and pre-merged in `%s`. Nothing is switched yet; Herdr still runs the old copy.\n" % stage)
+    w("- Base used to tell the user's edits from upstream edits: %s" % record["base"])
+    w("- A copy of every file the user changed or added: `%s/local/`; diffs: `%s/diffs/`; full record: `%s/result.json`" % (work, work, work))
+    w("- `resolved.txt` in `%s`: one path per line, for each file where you deliberately chose something other than what the check expects.\n" % work)
+    for k in CLASS_ORDER:
+        items = by.get(k, [])
+        if not items:
+            continue
+        title, note = TITLES[k]
+        w("## %s (%d)\n" % (title, len(items)))
+        w(note + "\n")
+        cap = 40 if k in ("upstream", "same", "only_new", "left_behind") else len(items)
+        for e in items[:cap]:
+            extra = e["note"] if e["note"] and e["note"] != note else ""
+            w("- `%s`%s" % (show(e["path"]), " - " + extra if extra else ""))
+        if len(items) > cap:
+            w("- ... %d more in result.json" % (len(items) - cap))
+        w("")
+    w("## Rules\n")
+    w("1. Keep every user change unless the new version already does the same thing; say which in your report.")
+    w("2. If a user change is a new panel, page or block, prefer moving it into an add-on (`<config>/extensions/<name>/` with a manifest, like the bundled `hello-block`). Add-ons survive upgrades without merging.")
+    w("3. Edit only files inside `%s` (and `resolved.txt`). Do not touch the old copy, the runs folder or Herdr's settings." % stage)
+    w("4. Leave `%s` in the new folder and `result.json` in the work folder alone; verify fails if either is changed." % MANIFEST)
+    if suggest_ref:
+        w("5. The old copy is a git checkout with no install record. If you can find the commit where it last matched an upstream Cockpit release, delete the new folder and the work folder and rerun merge with `--base-ref <commit>` to get real three-way merges.")
+    w("\n## Check (must pass before switching)\n")
+    w("```sh\nsh %s verify --dir %s --work-dir %s\n```\n" % (Q(me), Q(stage), Q(work)))
+    w("It FAILS if a kept or added user file no longer matches the user's copy, a file the user deleted is back, an automatically merged file was changed afterwards, a shipped file is missing, a conflict still has markers or is still the plain new version, a deleted-vs-changed file has no decision, the old copy changed after the merge, a Python / JSON / JavaScript file does not parse, or the backend does not serve the page and the add-on list. It WARNS when lines the user added are not found as-is (or lines the user removed are back) in a conflict file: those need judgement, so answer every WARN line in your report. If you deliberately chose otherwise for a file, put its path in `%s/resolved.txt` (add-on files as `extensions/<path>`) and explain in your report; that never skips the parse check for files you edited. Report the full output.\n" % work)
+    w("## Switch (only after verify passes; ask the user first)\n")
+    w("```sh")
+    for pid in link_old:
+        w("herdr plugin unlink %s" % pid)
+    if not link_old:
+        w("herdr plugin list                     # if an old Cockpit is still linked: herdr plugin unlink <id>")
+    w("herdr plugin link %s" % Q(stage / "plugin"))
+    w("sh %s install --addons-only --dir %s" % (Q(me), Q(stage)))
+    w("```\n")
+    w("To go back: `herdr plugin unlink herdr-cockpit`, then `herdr plugin link %s`." % Q(old / "plugin"))
+    if by.get("left_behind"):
+        w("\nKeep the old folder until the user has checked the files listed under *Left behind*; they exist only there.")
+    w("\nThe merged folder holds user files, so `uninstall` will not delete it; remove it yourself if it is ever no longer wanted.")
+    (work / "MERGE.md").write_text("\n".join(L) + "\n")
+
+
+# ---------- verify ----------
+
+OUR_MARK = re.compile(rb"^(<<<<<<< yours|\|\|\|\|\|\|\| base|>>>>>>> new)$", re.M)
+ANY_MARK = re.compile(rb"^(<{7}( .*)?|\|{7}( .*)?|={7}|>{7}( .*)?)$", re.M)
+
+
+def free_port():
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close(); return port
+
+
+def parse_check(p, node):
+    """None if the file parses, else a short reason"""
+    data = p.read_bytes()
+    if p.suffix == ".py":
+        try:
+            compile(data, str(p), "exec")
+        except (SyntaxError, ValueError) as e:
+            return str(e)[:120]
+    elif p.suffix == ".json":
+        try:
+            json.loads(data)
+        except ValueError as e:
+            return str(e)[:120]
+    elif p.suffix in (".js", ".mjs") and node:
+        r = subprocess.run([node, "--check", str(p)], capture_output=True, text=True)
+        if r.returncode:
+            lines = [x for x in r.stderr.splitlines() if "Error" in x] or ["syntax error"]
+            return lines[0].strip()[:120]
+    return None
+
+
+def verify(a):
+    d = (Path(a.dir).expanduser() if a.dir else SHARE / VERSION).absolute()
+    work = Path(a.work_dir).expanduser() if a.work_dir else default_work(d)
+    if not d.is_dir():
+        print("verify: no folder %s" % d); return 1
+    node = shutil.which("node")
+    bad, notes, warns = [], [], []
+    res = None
+    m = merge_entry(d)
+    if m and not a.work_dir:
+        work = Path(m["work"])
+    if (work / "result.json").exists():
+        res = json.loads((work / "result.json").read_text())
+        if Path(res.get("to", "")) != d.resolve():
+            print("verify: %s/result.json belongs to %s, not %s" % (work, res.get("to"), d)); return 1
+        if m and sha(work / "result.json") != m.get("result_sha"):
+            bad.append("merge record %s/result.json was changed after merge; it must stay as merge wrote it" % work)
+    elif m:
+        bad.append("merge record missing: %s/result.json (this folder was made by merge; the record must stay)" % work)
+    else:
+        notes.append("no merge record for this folder: only generic checks")
+    done = set()
+    if (work / "resolved.txt").exists():
+        done = {ln.strip() for ln in (work / "resolved.txt").read_text().splitlines() if ln.strip() and not ln.startswith("#")}
+    check_parse, agent_touched = set(), set()
+    for n in tree_files(d):
+        if any(part in ("__pycache__", ".git") for part in Path(n).parts):
+            continue
+        if OUR_MARK.search((d / n).read_bytes()):
+            bad.append("conflict marker left: " + n)
+        if n.endswith((".py", ".json", ".js", ".mjs")) and "node_modules" not in Path(n).parts:
+            check_parse.add(n)
+    if res:
+        def cur(n):
+            p = d / n
+            return sha(p) if p.is_file() and not p.is_symlink() else None
+        cls_of = {e["path"]: e for e in res["entries"]}
+        if res.get("manifest_sha") and (not (d / MANIFEST).is_file() or sha(d / MANIFEST) != res["manifest_sha"]):
+            bad.append("%s in the new folder was changed or removed; it must stay as merge wrote it" % MANIFEST)
+        moved = old_changes(res)
+        if moved:
+            bad.append("the old copy changed after the merge (%d file(s), e.g. %s); those changes are not in the new folder. "
+                       "Delete the new folder and the work folder and run merge again." % (len(moved), ", ".join(moved[:3])))
+        for n in res["new_files"]:
+            e = cls_of.get(n, {})
+            if n not in done and e.get("class") not in ("deleted_by_you", "decide") and cur(n) is None:
+                bad.append("shipped file missing: " + n)
+        for e in res["entries"]:
+            n, c = e["path"], e["class"]
+            now = cur(n)
+            if now is not None and c in ("conflict", "conflict_manual", "review", "auto_merged", "kept", "added", "decide") and now != e.get("local"):
+                agent_touched.add(n)
+            if n in done:
+                continue
+            if c in ("kept", "added") and now != e["local"]:
+                bad.append("user change dropped: %s no longer matches the user's copy in local/" % n)
+            elif c == "deleted_by_you" and now is not None:
+                bad.append("user deleted %s, but it is back" % n)
+            elif c == "decide":
+                bad.append("no decision recorded for %s (%s); list it in resolved.txt once decided" % (n, e["note"].split(":")[0]))
+            elif c == "auto_merged" and now != e.get("merged"):
+                bad.append("%s changed after the automatic merge; if that was deliberate, list it in resolved.txt" % n)
+            elif c in ("conflict", "conflict_manual"):
+                pristine = BASES / VERSION / n
+                if now is None:
+                    bad.append("conflict file missing: " + n)
+                elif now == e["new"] or (pristine.is_file() and normalized((d / n).read_bytes()) == normalized(pristine.read_bytes())):
+                    bad.append("not merged yet: %s is still the plain new version (user's copy in local/)" % n)
+                elif c == "conflict" and re.search(rb"^={7}$", (d / n).read_bytes(), re.M):
+                    warns.append("%s still has a ======= line; make sure it is not a leftover conflict separator" % n)
+            elif c == "review" and now is not None and now == e["new"]:
+                warns.append("%s is the plain new version; confirm none of the user's changes in local/ were needed" % n)
+            ex = e.get("expect")
+            if ex and now is not None and c in ("conflict", "conflict_manual"):
+                text = (d / n).read_bytes().decode("utf-8", "replace")
+                lost = [l for l, k in ex["need"].items() if text.count(l) < k]
+                back = [r for r, k in ex["most"].items() if text.count(r) > k]
+                if lost:
+                    warns.append("%s: %d line(s) the user added are not found as-is, e.g. %r - confirm each was kept or deliberately changed"
+                                 % (n, len(lost), lost[0][:80]))
+                if back:
+                    warns.append("%s: %d line(s) the user removed are present again, e.g. %r - confirm this is intended"
+                                 % (n, len(back), back[0][:80]))
+            if now is not None and c in ("conflict", "conflict_manual", "review", "auto_merged", "kept", "added", "decide"):
+                check_parse.add(n)
+    if not node:
+        notes.append("node not found: JavaScript files were not syntax-checked")
+    for n in sorted(check_parse - (done - agent_touched)):
+        why = parse_check(d / n, node)
+        if why:
+            bad.append("does not parse: %s (%s)" % (n, why))
+    ext = (Path(a.config_dir).expanduser() if a.config_dir else DEFAULT_CONFIG) / "extensions"
+    if ext.is_dir():
+        for n in tree_files(ext):
+            if n.endswith((".py", ".js", ".mjs")) and "node_modules" not in Path(n).parts and ("extensions/" + n) not in done:
+                why = parse_check(ext / n, node)
+                if why:
+                    bad.append("add-on file does not parse: %s (%s)" % (ext / n, why))
+    if not has_extension_point(d):
+        bad.append("missing extension point: cockpit/herdr_extensions.py")
+    if not bad:
+        with tempfile.TemporaryDirectory(prefix="cockpit-verify-") as t:
+            port = free_port()
+            env = dict(os.environ, HERDR_PLUGIN_CONFIG_DIR=t + "/config", PYTHONDONTWRITEBYTECODE="1")
+            proc = subprocess.Popen([sys.executable, "-B", str(d / "cockpit/serve.py"), "--port", str(port), "--herdr", t + "/no-socket", t + "/runs"],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env)
+            try:
+                ok = {}
+                for _ in range(40):
+                    time.sleep(0.25)
+                    try:
+                        ok["page"] = urllib.request.urlopen("http://127.0.0.1:%d/web/herdr/" % port, timeout=2).status
+                        ok["ext"] = json.load(urllib.request.urlopen("http://127.0.0.1:%d/herdr/extensions" % port, timeout=2))
+                        break
+                    except OSError:
+                        if proc.poll() is not None:
+                            break
+                if ok.get("page") != 200 or "extensions" not in ok.get("ext", {}):
+                    err = proc.stderr.read().decode()[-300:] if proc.poll() is not None else ""
+                    bad.append("backend did not serve the page and add-on list" + (": " + err if err else ""))
+            finally:
+                proc.terminate(); proc.wait(5)
+    bad = list(dict.fromkeys(bad))
+    for n in notes:
+        print("note: " + n)
+    for wmsg in warns:
+        print("WARN " + wmsg)
+    for b in bad:
+        print("FAIL " + b)
+    print("verify %s: %s" % (d, ("PASS" + (" with %d warning(s): address each one in your report" % len(warns) if warns else "")) if not bad else "FAIL (%d)" % len(bad)))
+    return 1 if bad else 0
+
+
+# ---------- main ----------
+
 def main():
     ap = argparse.ArgumentParser(prog="herdr-cockpit.sh", description=(
-        "Install Cockpit for Herdr: the core page and backend, the add-ons (%s), "
-        "the skills and tools. Version %s." % (", ".join(PATCHES), VERSION)))
-    ap.add_argument("command", nargs="?", default="install", choices=["install", "uninstall", "status"])
-    ap.add_argument("--dir", help="core installation folder (default: version folder under ~/.local/share/herdr-cockpit-public)")
-    ap.add_argument("--no-link", action="store_true", help="do not register with Herdr")
-    ap.add_argument("--force", action="store_true", help="allow replacing or removing a different core version")
-    ap.add_argument("--config-dir", default=str(DEFAULT_CONFIG), help="add-on folder parent (default: %(default)s)")
+        "Install Cockpit for Herdr: the core page and backend, the add-ons (%s), the skills and tools. "
+        "Already have an older or edited Cockpit? Use merge: it keeps your changes and writes MERGE.md for an agent. "
+        "Version %s." % (", ".join(PATCHES), VERSION)))
+    ap.add_argument("command", nargs="?", default="install", choices=["install", "uninstall", "status", "merge", "verify"])
+    ap.add_argument("--dir", help="core folder (default: version folder under ~/.local/share/herdr-cockpit-public)")
+    ap.add_argument("--no-link", action="store_true", help="do not call Herdr")
+    ap.add_argument("--force", action="store_true", help="install beside an edited older Cockpit; allow replacing or removing a different core version")
+    ap.add_argument("--config-dir", help="add-on folder parent (default: the linked Cockpit's Herdr config folder, else %s)" % DEFAULT_CONFIG)
     ap.add_argument("--extras-dir", default=str(EXTRAS), help="where skills/ and tools/ go (default: %(default)s)")
-    ap.add_argument("--core-only", action="store_true", help="install the core only (no add-ons, skills or tools)")
+    ap.add_argument("--core-only", action="store_true", help="install the core only")
+    ap.add_argument("--addons-only", action="store_true", help="install the add-ons only (checks the core has the extension point)")
+    ap.add_argument("--from", dest="from_dir", help="merge: the existing Cockpit folder (default: the one Herdr links, else the newest installed version)")
+    ap.add_argument("--base-ref", help="merge: git commit where an old git checkout last matched an upstream release")
+    ap.add_argument("--work-dir", help="merge/verify: folder for MERGE.md, the user's copies and diffs (default: merge-<folder name> next to the new folder)")
     a = ap.parse_args(sys.argv[2:])
-    core = []
-    if a.dir: core += ["--dir", a.dir]
-    if a.no_link: core += ["--no-link"]
-    if a.force: core += ["--force"]
-    cfg = ["--config-dir", a.config_dir]
+    if a.command == "verify":
+        sys.exit(verify(a))
+    core = (["--dir", a.dir] if a.dir else []) + (["--no-link"] if a.no_link else []) + (["--force"] if a.force else [])
+    linked = [] if a.no_link else herdr_cockpits()
+    mine = [x for x in linked if x[0] == "herdr-cockpit"]
+    cfg = Path(a.config_dir).expanduser() if a.config_dir else (mine[0][2] if mine and mine[0][2] else DEFAULT_CONFIG)
+    core_dir = (Path(a.dir).expanduser() if a.dir else SHARE / VERSION).absolute()
+    default_core = not a.dir or core_dir.resolve() == (SHARE / VERSION).resolve()
     extras = Path(a.extras_dir).expanduser()
     with tempfile.TemporaryDirectory(prefix="cockpit-bundle-") as tmp:
         src = payload(tmp)
         rc = 0
+        if a.command == "merge":
+            sys.exit(merge(a, src))
         if a.command == "install":
-            if sh(src / "core.sh", "install", *core):
-                sys.exit("core install failed; nothing else was installed")
+            if a.addons_only:
+                if not (core_dir / "cockpit").is_dir():
+                    sys.exit("no Cockpit core at %s (check --dir)" % core_dir)
+                sys.exit(addons(src, cfg, core_dir))
+            merged = merge_record_for(core_dir)
+            if not a.force and not merged:
+                block = ["Herdr links another Cockpit: %s at %s" % (pid, d) for pid, d, _ in linked
+                         if not (d / MANIFEST).exists() and not merged_into(d.resolve())]
+                cands = set(SHARE.glob("0.*")) | {Path(x) for x in index().get("installs", [])} | {d for _, d, _ in linked}
+                for d in sorted(cands):
+                    d = d.resolve()
+                    if d != core_dir.resolve() and (d / MANIFEST).exists() and not merged_into(d):
+                        ch = edited(d)
+                        if ch:
+                            hint = "  ->  sh herdr-cockpit.sh merge --from %s" % shlex.quote(str(d))
+                            block.append("%s has %d edited file(s), e.g. %s%s" % (d, len(ch), ", ".join(ch[:3]), hint))
+                if block:
+                    print("STOP: an existing Cockpit has changes a plain install would leave behind:\n  " + "\n  ".join(block)
+                          + "\nUpgrade and keep them:  sh herdr-cockpit.sh merge   (writes MERGE.md for an agent)"
+                          + "\nOr install a clean copy beside it anyway:  sh herdr-cockpit.sh install --force", file=sys.stderr)
+                    sys.exit(1)
+            if merged and not a.force:
+                r = Path(merged["work"]) / "result.json"
+                moved = old_changes(json.loads(r.read_text())) if r.exists() else []
+                if moved:
+                    sys.exit("STOP: the old copy %s changed after the merge (%d file(s), e.g. %s); those changes are not in %s.\n"
+                             "Delete %s and %s and run merge again." % (merged["from"], len(moved), ", ".join(moved[:3]), core_dir, core_dir, merged["work"]))
+            same_edited = (not merged and (core_dir / MANIFEST).exists()
+                           and json.loads((core_dir / MANIFEST).read_text()).get("version") == VERSION and edited(core_dir))
+            if same_edited:
+                print("%s is already version %s and holds your edits (%d file(s)); the core is left as it is."
+                      % (core_dir, VERSION, len(edited(core_dir))))
+            elif merged:
+                print("%s is your merged upgrade to %s; the core is already there. Check it with: sh herdr-cockpit.sh verify --dir %s"
+                      % (core_dir, VERSION, core_dir))
+            elif sh(src / "core.sh", "install", *core):
+                print("core install failed; nothing else was installed. If it says files changed since install, "
+                      "this Cockpit was edited: run  sh herdr-cockpit.sh merge  to upgrade and keep the edits.", file=sys.stderr)
+                sys.exit(1)
+            else:
+                note_install(core_dir)
+                if save_base(core_dir) is None:
+                    print("warning: installed files already differ from the package; no pristine copy saved", file=sys.stderr)
             if not a.core_only:
-                for p in PATCHES:
-                    rc |= sh(src / "patches" / (p + ".sh"), "install", *cfg)
+                rc |= addons(src, cfg, core_dir)
                 n = copy_extras(src, extras)
                 print("skills and tools: %d files in %s" % (n, extras))
                 print("  to use a skill with Claude Code: cp -R %s/skills/<name> ~/.claude/skills/" % extras)
                 print("  Flows data: python3 %s/tools/lane_flow.py <folder> <lane>... --output flows.json" % extras)
         elif a.command == "uninstall":
-            for p in reversed(PATCHES):
-                rc |= sh(src / "patches" / (p + ".sh"), "uninstall", *cfg)
-            print("skills and tools: removed %d files" % remove_extras(extras))
-            rc |= sh(src / "core.sh", "uninstall", *core)
+            if merge_record_for(core_dir):
+                sys.exit("%s is a merged upgrade holding your own files; uninstall never deletes those. "
+                         "Back it up, then remove it yourself (rm -r). Nothing was removed." % core_dir)
+            if not (core_dir / MANIFEST).exists():
+                sys.exit("no Cockpit %s installed at %s; nothing was removed. Use --dir, or the installer of the version you have." % (VERSION, core_dir))
+            def unwritable(root):
+                return [str(q) for q in [root] + [x for x in root.rglob("*") if x.is_dir()] if not os.access(q, os.W_OK | os.X_OK)]
+            others = [Path(x) for x in index().get("installs", []) if Path(x).resolve() != core_dir.resolve() and (Path(x) / MANIFEST).exists()]
+            others += [x for x in SHARE.glob("0.*") if (x / MANIFEST).exists() and x.resolve() != core_dir.resolve() and x not in others]
+            if others:
+                default_core = False  # add-ons, skills and tools are shared with the other install
+            locked = unwritable(core_dir) + (unwritable(core_dir.parent)[:1] if not os.access(core_dir.parent, os.W_OK) else [])
+            if default_core and extras.exists():
+                locked += unwritable(extras)
+            if default_core:
+                for p in PATCHES:
+                    if (cfg / "extensions" / p).is_dir():
+                        locked += unwritable(cfg / "extensions" / p)
+            if locked:
+                sys.exit("cannot delete inside: %s; fix the permissions first. Nothing was removed." % ", ".join(locked[:3]))
+            for junk in [x for x in core_dir.rglob("*") if x.name in JUNK and x.is_file()]:
+                junk.unlink()
+            if default_core:
+                blocked = []
+                for p in PATCHES:
+                    out = subprocess.run(["/bin/sh", str(src / "patches" / (p + ".sh")), "status", "--config-dir", str(cfg)],
+                                         capture_output=True, text=True).stdout
+                    if "checksums verified" not in out and "Not installed" not in out:
+                        blocked.append("%s: %s" % (p, out.strip().splitlines()[-1] if out.strip() else "unknown state"))
+                if blocked:
+                    sys.exit("add-on(s) changed since install, so uninstall would stop halfway; nothing was removed:\n  "
+                             + "\n  ".join(blocked) + "\nRestore or move your changes, then run uninstall again.")
+            if sh(src / "core.sh", "uninstall", *core):
+                sys.exit("core uninstall failed (see above); add-ons, skills and tools were left in place")
+            forget_install(core_dir)
+            if default_core:
+                for p in reversed(PATCHES):
+                    rc |= sh(src / "patches" / (p + ".sh"), "uninstall", "--config-dir", str(cfg))
+                print("skills and tools: removed %d files" % remove_extras(extras))
+            else:
+                print("removed the core at %s only; add-ons, skills and tools are shared with %s and were kept"
+                      % (core_dir, ", ".join(map(str, others)) if others else "the default install"))
+            same_version_left = [d for d in SHARE.glob("0.*") if (d / MANIFEST).exists()
+                                 and json.loads((d / MANIFEST).read_text()).get("version") == VERSION]
+            if default_core and not same_version_left:
+                shutil.rmtree(BASES / VERSION, ignore_errors=True)
+                if BASES.exists() and not any(BASES.iterdir()):
+                    BASES.rmdir()
         else:
             rc |= sh(src / "core.sh", "status", *core)
             for p in PATCHES:
-                rc |= sh(src / "patches" / (p + ".sh"), "status", *cfg)
+                rc |= sh(src / "patches" / (p + ".sh"), "status", "--config-dir", str(cfg))
             m = extras / ".bundle-files.json"
-            print("skills and tools: " + ("%d files in %s" % (len(json.loads(m.read_text())), extras) if m.exists() else "not installed"))
+            print("skills and tools: " + ("%d files in %s" % (len(extras_record(extras)), extras) if m.exists() else "not installed"))
         sys.exit(1 if rc else 0)
 
 
