@@ -1,9 +1,0 @@
-These files are copied unmodified from pstack v0.15.48
-(https://github.com/cursor/plugins/tree/main/pstack), MIT License, Copyright (c) 2026 Lauren Tan:
-
-  skills/reframe/SKILL.md
-  skills/unslop/SKILL.md
-  skills/interrogate/SKILL.md
-  docs/harness/claude-code.md   (linked from interrogate)
-
-See LICENSE in this folder.

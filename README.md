@@ -13,7 +13,7 @@ One file, `herdr-cockpit.sh`, installs everything:
 | `task-flow` add-on | **Flows** page: each work lane drawn as an agent loop from local logs and reports. |
 | `debug-inspector` add-on | **Debug inspector**: point at any block and see which file and line built it. |
 | `tools/lane_flow.py` | Turns a folder of `logs/` and `reports/` into data for the Flows page. |
-| `skills/` | Agent skills: `parallel-lanes`, `ui-gap-loop`, `lane-report`, and three third-party `pstack` skills (MIT). Also readable in this repo. |
+| `skills/` | Agent skills: `parallel-lanes`, `ui-gap-loop`, `lane-report`, and three third-party `pstack` skills (MIT). |
 
 ## Install
 
@@ -71,23 +71,13 @@ In Herdr the plugin adds **Open Cockpit**, **Open this agent in Cockpit**, **Coc
 
 Answers and messages wait in the page's outbox until you press **Send**. Orders need a team: two or more named Herdr agents (`lead` leads), or a `team.json` in the config folder above.
 
-## What the parts look like
+## What the parts do
 
 **AgentLoop** - one card per step (model, status, summary, tokens, tools), review returns drawn as arcs, artifacts as a grid; click a step, a count or an artifact for details.
 
-![AgentLoop](docs/img/aloop-default.png)
-![AgentLoop step card](docs/img/aloop-card-build.png)
-
 **DataTable** - a spreadsheet-like table: sort by column, select a cell or a range, copy and paste (TSV), edit by typing or double-click (Enter / Tab commit, Escape cancels), number parsing and formatting, undo / redo, add and clear rows, a tag picker, full keyboard use and screen-reader labels.
 
-![DataTable](docs/img/dt3-default.png)
-![DataTable range selection](docs/img/dt3-range-selected.png)
-![DataTable tag picker](docs/img/dt3-tag-picker-open.png)
-![DataTable dark](docs/img/dt3-dark.png)
-
 **Flows** (`task-flow` add-on) - every lane as an AgentLoop; self-reports and independent reviews are marked separately; report cards show title, kind, verdict and excerpt. The package ships a two-flow fictional sample; generate your own with `python3 ~/.local/share/herdr-cockpit-public/extras/tools/lane_flow.py <folder> <lane>... --output flows.json` and keep it local.
-
-![Flows](docs/img/flows.png)
 
 **Debug inspector** (`debug-inspector` add-on) - open the page with `?debug=1`, hold Option and click any block: the panel shows the file and line that created it, its outer blocks, the creation call chain, the highlighted source and the rendered HTML. Pick / Escape to select and release. Off unless `debug=1`.
 
@@ -104,4 +94,4 @@ Preview. Tested against a stand-in Herdr and in a browser; terminal key handling
 
 ## Licence and third-party code
 
-`skills/pstack/` is copied unmodified from pstack v0.15.48 (MIT, Copyright (c) 2026 Lauren Tan); see `skills/pstack/LICENSE` and `skills/pstack/NOTICE`. Model logos used as agent avatars belong to their owners.
+The bundled `skills/pstack/` is copied unmodified from pstack v0.15.48 (MIT, Copyright (c) 2026 Lauren Tan); its `LICENSE` and `NOTICE` are installed with it under `extras/skills/pstack/`. Model logos used as agent avatars belong to their owners.
